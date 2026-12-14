@@ -2,10 +2,9 @@ import "server-only";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { retrievePaymentIntent, type PMPaymentIntent } from "@/lib/billing/paymongo";
 import { sendEmail, emailLayout, getUserEmail } from "@/lib/email";
-import { BILLING_INTERVAL, BILLING_PERIOD_DAYS, type PlanTier } from "@/lib/billing/plans";
+import { BILLING_PERIOD_DAYS, type PlanTier } from "@/lib/billing/plans";
 import { coerceTrack } from "@/lib/tracks";
 
-const DAY = 24 * 60 * 60 * 1000;
 
 /**
  * Apply a Payment Intent's result to the student's subscription row.
@@ -47,59 +46,35 @@ export async function applyPaymentIntentResult(intentId: string): Promise<{
   const db = createAdminClient();
 
   if (succeeded) {
-    // The payment, not the intent, is the unit of money: an intent that was
-    // retried after a failure carries several payments and only the successful
-    // one may buy time. Fall back to the intent id when PayMongo has not
-    // attached a payment yet, so a replay still collides with itself.
-    const paymentKey = latestPayment?.id ?? intentId;
-
-    const { error: claimError } = await db.from("billing_fulfillments").insert({
-      payment_id: paymentKey,
-      user_id: userId,
-      intent_id: intentId,
-      plan,
-      track,
+    // One call, one transaction. The claim and the extension have to commit or
+    // roll back together: committing the claim first — as an earlier version of
+    // this did — meant a failed extension left the ledger saying "applied"
+    // while the student had no access, and every retry then reported success.
+    //
+    // Both ids go in. The intent is the unit of purchase, but which id is
+    // available depends on when we look: a webhook can arrive before PayMongo
+    // attaches the payment. Keying on whichever one happened to exist let the
+    // same intent be claimed twice under two different keys, which is the bug
+    // the ledger exists to prevent. The function treats a collision on either
+    // as already fulfilled.
+    const { error } = await db.rpc("apply_payment_fulfillment", {
+      p_intent_id: intentId,
+      p_payment_id: latestPayment?.id ?? null,
+      p_user_id: userId,
+      p_plan: plan,
+      p_track: track,
+      p_period_days: BILLING_PERIOD_DAYS,
     });
 
-    if (claimError) {
-      // 23505 — someone else already applied this payment. The student is paid
-      // up either way, so report success and leave the period alone.
-      if (claimError.code === "23505") return { status: "paid", plan };
-      // Anything else means we cannot prove this payment is unapplied. Refusing
-      // to extend risks a student paying and waiting; extending risks giving
-      // the year away twice, which is the bug this exists to stop. Fail loudly
-      // instead: the webhook returns non-2xx, PayMongo retries, and a human
-      // sees it.
-      throw new Error(`Could not claim payment ${paymentKey}: ${claimError.message}`);
+    // Never swallow this. A student has been charged; if we cannot record it we
+    // must not tell PayMongo we are done. Throwing returns a non-2xx, PayMongo
+    // retries, and the whole transaction runs again from a clean state.
+    if (error) {
+      throw new Error(`Fulfilment failed for intent ${intentId}: ${error.message}`);
     }
 
-    const { data: existing } = await db
-      .from("subscriptions")
-      .select("current_period_end, track")
-      .eq("user_id", userId)
-      .maybeSingle();
-
-    // Paying again while still active extends from the existing end date, so a
-    // student never loses time they already paid for. That only holds within one
-    // track: a student switching from NMAT to PLE is buying access they did not
-    // have, so their remaining NMAT time must not roll over into it.
-    const sameTrack = coerceTrack(existing?.track) === track;
-    const base =
-      sameTrack && existing?.current_period_end
-        ? Math.max(new Date(existing.current_period_end).getTime(), Date.now())
-        : Date.now();
-    const newPeriodEnd = new Date(base + BILLING_PERIOD_DAYS * DAY).toISOString();
-
-    await db.from("subscriptions").upsert({
-      user_id: userId,
-      plan,
-      track,
-      interval: BILLING_INTERVAL,
-      status: "active",
-      paymongo_last_payment_id: latestPayment?.id ?? intentId,
-      current_period_end: newPeriodEnd,
-      updated_at: new Date().toISOString(),
-    });
+    // `applied` false means someone else got there first — still paid, and the
+    // period is already correct, so there is nothing to add.
     return { status: "paid", plan };
   }
 
