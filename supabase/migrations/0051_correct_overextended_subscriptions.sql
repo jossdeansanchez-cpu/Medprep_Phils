@@ -27,6 +27,21 @@ create table if not exists public.subscriptions_overextend_backup (
   backed_up_at       timestamptz not null default now()
 );
 
+-- Lock it before a single row goes in. PostgREST exposes the public schema, so
+-- without this the table is readable by anon and authenticated — five students'
+-- plan, track and billing period, queryable by anyone holding the publishable
+-- key. RLS with no policy plus the revoke is the same shield billing_fulfillments
+-- and attempt_question_keys use; the service role bypasses both.
+--
+-- This was missed on the first pass and the table shipped readable until a
+-- follow-up migration closed it. Lock the table in the same migration that
+-- creates it, every time.
+alter table public.subscriptions_overextend_backup enable row level security;
+revoke all on table public.subscriptions_overextend_backup from public, anon, authenticated;
+
+comment on table public.subscriptions_overextend_backup is
+  'Pre-correction state of subscriptions over-extended by the double-fulfillment bug. Service-role only: no policy is defined, deliberately.';
+
 with affected as (
   select s.user_id, s.plan, s.track, s.current_period_end, s.updated_at
   from public.subscriptions s
