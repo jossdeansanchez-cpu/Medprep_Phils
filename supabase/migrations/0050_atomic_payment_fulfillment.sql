@@ -121,5 +121,12 @@ begin
 end;
 $$;
 
+-- FROM PUBLIC matters and is not decoration. PostgreSQL grants EXECUTE on a new
+-- function to PUBLIC, which anon and authenticated inherit, so revoking from
+-- those two roles alone leaves the grant intact — verified on production, where
+-- authenticated could still execute after exactly that revoke. This is a
+-- SECURITY DEFINER function that writes subscriptions: left open, any signed-in
+-- student could call it over PostgREST and grant themselves Max Pro. Only the
+-- service role, which bypasses grants entirely, may run it.
 revoke all on function public.apply_payment_fulfillment(text, text, uuid, public.plan_tier, public.exam_track, integer)
-  from anon, authenticated;
+  from public, anon, authenticated;
