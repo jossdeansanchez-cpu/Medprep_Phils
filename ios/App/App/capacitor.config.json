@@ -1,0 +1,19 @@
+{
+	"appId": "com.medprepacad.app",
+	"appName": "MEDprep",
+	"webDir": "ios-shell",
+	"server": {
+		"url": "https://medprepacad.com",
+		"cleartext": false
+	},
+	"ios": {
+		"appendUserAgent": "MEDprepiOS",
+		"backgroundColor": "#eef4fb"
+	},
+	"packageClassList": [
+		"AppPlugin",
+		"HapticsPlugin",
+		"LocalNotificationsPlugin",
+		"NativeBiometricPlugin"
+	]
+}

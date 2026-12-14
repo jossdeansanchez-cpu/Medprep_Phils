@@ -9,9 +9,23 @@ const DAY = 24 * 60 * 60 * 1000;
 
 /**
  * Apply a Payment Intent's result to the student's subscription row.
- * Called from both the webhook (primary path) and the checkout return page
- * (fallback, in case the webhook is slow or misses) — safe to call twice for
- * the same intent since it re-derives state from PayMongo each time.
+ *
+ * Called from three places — the PayMongo webhook (primary),
+ * /api/paymongo/confirm-intent, and the account page on return from checkout —
+ * and PayMongo retries the webhook on any non-2xx, so the same payment arrives
+ * here several times as a matter of course.
+ *
+ * It used to claim that was safe "since it re-derives state from PayMongo each
+ * time". Only the *intent* was re-derived; the new expiry came from the
+ * subscription row, so every repeat call stacked another year on the last one.
+ * 45 of 86 paying students ended up with two years for one year's payment.
+ *
+ * Idempotency now comes from a claim on public.billing_fulfillments, whose
+ * primary key is the payment id. A "have we applied this?" read would not do:
+ * the webhook and the return page routinely arrive together and would both read
+ * "no" before either wrote. The insert decides it atomically — one caller wins
+ * and extends, the rest see the conflict and return the same answer without
+ * touching the period.
  */
 export async function applyPaymentIntentResult(intentId: string): Promise<{
   status: "paid" | "pending" | "failed";
@@ -33,6 +47,32 @@ export async function applyPaymentIntentResult(intentId: string): Promise<{
   const db = createAdminClient();
 
   if (succeeded) {
+    // The payment, not the intent, is the unit of money: an intent that was
+    // retried after a failure carries several payments and only the successful
+    // one may buy time. Fall back to the intent id when PayMongo has not
+    // attached a payment yet, so a replay still collides with itself.
+    const paymentKey = latestPayment?.id ?? intentId;
+
+    const { error: claimError } = await db.from("billing_fulfillments").insert({
+      payment_id: paymentKey,
+      user_id: userId,
+      intent_id: intentId,
+      plan,
+      track,
+    });
+
+    if (claimError) {
+      // 23505 — someone else already applied this payment. The student is paid
+      // up either way, so report success and leave the period alone.
+      if (claimError.code === "23505") return { status: "paid", plan };
+      // Anything else means we cannot prove this payment is unapplied. Refusing
+      // to extend risks a student paying and waiting; extending risks giving
+      // the year away twice, which is the bug this exists to stop. Fail loudly
+      // instead: the webhook returns non-2xx, PayMongo retries, and a human
+      // sees it.
+      throw new Error(`Could not claim payment ${paymentKey}: ${claimError.message}`);
+    }
+
     const { data: existing } = await db
       .from("subscriptions")
       .select("current_period_end, track")
